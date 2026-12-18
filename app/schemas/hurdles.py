@@ -216,6 +216,7 @@ class RaceEntryRead(BaseModel):
     id: uuid.UUID
     race_id: uuid.UUID
     hurdler_id: uuid.UUID
+    hurdler_name: str | None = None
     lane: int
     bib_number: int | None
     status: EntryStatus

@@ -1,14 +1,15 @@
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, get_args
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import hurdles_read, hurdles_write
 from app.db.session import get_db
+from app.models import AthleteMirror
 from app.models.hurdles import (
     Category,
     HurdleSplit,
@@ -41,6 +42,7 @@ from app.services.hurdles_metrics import POINTS, compute_metrics
 router = APIRouter(prefix="/races", tags=["hurdles-carreras"])
 
 PB_ATTR = {100: "pb_100mh_ms", 110: "pb_110mh_ms", 400: "pb_400mh_ms"}
+PB_BASE_ATTR = {100: "pb_100mh_base_ms", 110: "pb_110mh_base_ms", 400: "pb_400mh_base_ms"}
 
 
 # ---------------------------------------------------------------- helpers
@@ -152,6 +154,32 @@ async def _metrics_read(db: AsyncSession, entry_id: UUID) -> RaceMetricsRead | N
     )
 
 
+async def _entries_read(db: AsyncSession, entries: list[RaceEntry]) -> list[RaceEntryRead]:
+    """Convierte participaciones a su schema de lectura incluyendo el nombre del vallista (una sola consulta)."""
+    ids = {e.hurdler_id for e in entries}
+    names: dict = {}
+    if ids:
+        rows = await db.execute(
+            select(Hurdler.id, AthleteMirror)
+            .join(AthleteMirror, AthleteMirror.id == Hurdler.athlete_id)
+            .where(Hurdler.id.in_(ids))
+        )
+        for hid, a in rows.all():
+            names[hid] = " ".join(
+                p for p in (a.primer_nombre, a.segundo_nombre, a.primer_apellido, a.segundo_apellido) if p
+            )
+    out = []
+    for e in entries:
+        item = RaceEntryRead.model_validate(e)
+        item.hurdler_name = names.get(e.hurdler_id)
+        out.append(item)
+    return out
+
+
+async def _entry_read(db: AsyncSession, e: RaceEntry) -> RaceEntryRead:
+    return (await _entries_read(db, [e]))[0]
+
+
 async def _rank_race(db: AsyncSession, race: Race, now: datetime) -> list[RaceEntry]:
     """Puestos (los tiempos iguales empatan) y diferencia con el primero; con la carrera finalizada, también las marcas personales.
 
@@ -171,12 +199,6 @@ async def _rank_race(db: AsyncSession, race: Race, now: datetime) -> list[RaceEn
     )
     best = ranked[0].finish_time_ms if ranked else None
 
-    hurdlers: dict = {}
-    if race.status == "finished" and ranked:
-        hurdler_ids = {e.hurdler_id for e in ranked}
-        hr = await db.execute(select(Hurdler).where(Hurdler.id.in_(hurdler_ids)))
-        hurdlers = {h.id: h for h in hr.scalars().all()}
-
     prev_time, prev_pos = None, 0
     for idx, e in enumerate(ranked, start=1):
         pos = prev_pos if e.finish_time_ms == prev_time else idx
@@ -184,43 +206,47 @@ async def _rank_race(db: AsyncSession, race: Race, now: datetime) -> list[RaceEn
         e.gap_to_first_ms = e.finish_time_ms - best
         prev_time, prev_pos = e.finish_time_ms, pos
 
-        if race.status == "finished":
-            h = hurdlers.get(e.hurdler_id)
-            attr = PB_ATTR[race.distance_m]
-            current = getattr(h, attr) if h else None
-            if h and (current is None or e.finish_time_ms < current):
-                setattr(h, attr, e.finish_time_ms)
-                h.updated_at = now
+    if race.status == "finished":
+        await _sync_pb(db, {e.hurdler_id for e in entries}, race.distance_m, now)
     return entries
 
 
-async def _recompute_pb(db: AsyncSession, race: Race, now: datetime) -> None:
-    """Recalcula la marca personal (PB) de los vallistas de la carrera para su distancia.
+async def _sync_pb(db: AsyncSession, hurdler_ids: set, distance_m: int, now: datetime) -> None:
+    """PB vigente = mínimo entre la marca histórica base y el mejor tiempo en carreras finalizadas.
 
-    Se usa al dejar de estar la carrera finalizada, para revertir marcas que ya no corresponden.
+    Se recalcula desde cero, así que también baja o sube si se corrige un tiempo, se borra una
+    participación o la carrera deja de estar finalizada. Nunca borra la marca histórica base.
     """
-    attr = PB_ATTR[race.distance_m]
-    r = await db.execute(select(RaceEntry.hurdler_id).where(RaceEntry.race_id == race.id))
-    hurdler_ids = set(r.scalars().all())
-    for hurdler_id in hurdler_ids:
-        best = await db.scalar(
-            select(RaceEntry.finish_time_ms)
-            .join(Race, Race.id == RaceEntry.race_id)
-            .where(
-                RaceEntry.hurdler_id == hurdler_id,
-                RaceEntry.status == "finished",
-                RaceEntry.finish_time_ms.is_not(None),
-                Race.distance_m == race.distance_m,
-                Race.status == "finished",
-                Race.id != race.id,
-            )
-            .order_by(RaceEntry.finish_time_ms.asc())
-            .limit(1)
+    if not hurdler_ids:
+        return
+    await db.flush()
+    attr, base_attr = PB_ATTR[distance_m], PB_BASE_ATTR[distance_m]
+    rows = await db.execute(
+        select(RaceEntry.hurdler_id, func.min(RaceEntry.finish_time_ms))
+        .join(Race, Race.id == RaceEntry.race_id)
+        .where(
+            RaceEntry.hurdler_id.in_(hurdler_ids),
+            RaceEntry.status == "finished",
+            RaceEntry.finish_time_ms.is_not(None),
+            Race.distance_m == distance_m,
+            Race.status == "finished",
         )
-        h = await db.get(Hurdler, hurdler_id)
-        if h and getattr(h, attr) != best:
-            setattr(h, attr, best)
+        .group_by(RaceEntry.hurdler_id)
+    )
+    best_by = dict(rows.all())
+    hr = await db.execute(select(Hurdler).where(Hurdler.id.in_(hurdler_ids)))
+    for h in hr.scalars().all():
+        candidates = [t for t in (getattr(h, base_attr), best_by.get(h.id)) if t is not None]
+        pb = min(candidates) if candidates else None
+        if getattr(h, attr) != pb:
+            setattr(h, attr, pb)
             h.updated_at = now
+
+
+async def _recompute_pb(db: AsyncSession, race: Race, now: datetime) -> None:
+    """Recalcula el PB de los vallistas de la carrera (se usa al dejar de estar finalizada)."""
+    r = await db.execute(select(RaceEntry.hurdler_id).where(RaceEntry.race_id == race.id))
+    await _sync_pb(db, set(r.scalars().all()), race.distance_m, now)
 
 
 async def _finalize_race(db: AsyncSession, race: Race, now: datetime) -> None:
@@ -242,7 +268,7 @@ async def list_races(
     status_filter: str | None = None,
     suite_event_id: UUID | None = None,
     category_id: UUID | None = None,
-    distance_m: Distance | None = None,
+    distance_m: int | None = None,
     stage: str | None = None,
 ):
     q = select(Race).order_by(Race.scheduled_at.desc().nullslast(), Race.created_at.desc())
@@ -252,7 +278,9 @@ async def list_races(
         q = q.where(Race.suite_event_id == suite_event_id)
     if category_id:
         q = q.where(Race.category_id == category_id)
-    if distance_m:
+    if distance_m is not None:
+        if distance_m not in get_args(Distance):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "distance_m debe ser 100, 110 o 400")
         q = q.where(Race.distance_m == distance_m)
     if stage:
         q = q.where(Race.stage == stage)
@@ -337,7 +365,7 @@ async def list_entries(
 ):
     await _get_race(db, race_id)
     r = await db.execute(select(RaceEntry).where(RaceEntry.race_id == race_id).order_by(RaceEntry.lane))
-    return list(r.scalars().all())
+    return await _entries_read(db, list(r.scalars().all()))
 
 
 @router.post("/{race_id}/entries", response_model=RaceEntryRead, status_code=status.HTTP_201_CREATED)
@@ -375,7 +403,7 @@ async def create_entry(
         await _rank_race(db, race, now)
     await db.commit()
     await db.refresh(e)
-    return e
+    return await _entry_read(db, e)
 
 
 @router.patch("/{race_id}/entries/{entry_id}/anthropometry", response_model=RaceEntryRead)
@@ -393,7 +421,7 @@ async def update_entry_anthropometry(
     e.updated_at = datetime.now(timezone.utc)
     await db.commit()
     await db.refresh(e)
-    return e
+    return await _entry_read(db, e)
 
 
 @router.patch("/{race_id}/entries/{entry_id}/result", response_model=RaceEntryRead)
@@ -439,7 +467,7 @@ async def update_entry_result(
     await _refresh_metrics(db, race, e, now)
     await db.commit()
     await db.refresh(e)
-    return e
+    return await _entry_read(db, e)
 
 
 @router.delete("/{race_id}/entries/{entry_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -452,9 +480,12 @@ async def delete_entry(
     race = await _get_race(db, race_id)
     e = await _get_entry(db, race_id, entry_id)
     now = datetime.now(timezone.utc)
+    hurdler_id = e.hurdler_id
     await db.delete(e)
     await db.flush()
     await _rank_race(db, race, now)
+    if race.status == "finished":
+        await _sync_pb(db, {hurdler_id}, race.distance_m, now)
     race.updated_at = now
     await db.commit()
     return None

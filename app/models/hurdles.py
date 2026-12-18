@@ -123,6 +123,10 @@ class Hurdler(Base):
     pb_100mh_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pb_110mh_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pb_400mh_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Marcas históricas registradas a mano (previas al sistema). El PB vigente = min(base, mejor carrera finalizada).
+    pb_100mh_base_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pb_110mh_base_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pb_400mh_base_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

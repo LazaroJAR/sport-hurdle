@@ -114,6 +114,9 @@ async def create_hurdler_with_athlete(
         pb_100mh_ms=body.pb_100mh_ms,
         pb_110mh_ms=body.pb_110mh_ms,
         pb_400mh_ms=body.pb_400mh_ms,
+        pb_100mh_base_ms=body.pb_100mh_ms,
+        pb_110mh_base_ms=body.pb_110mh_ms,
+        pb_400mh_base_ms=body.pb_400mh_ms,
         active=True,
         updated_at=now,
     )
